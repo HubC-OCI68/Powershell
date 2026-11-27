@@ -419,6 +419,105 @@ if ($nasCmd) {
 }
 #endregion
 
+#region ---------- SureBackup ----------
+$sbJobRows = @(); $sbDetails = @(); $sbVerifRows = @(); $appGroupRows = @(); $vlabRows = @()
+if (Test-Cmd 'Get-VBRSureBackupJob') {
+    Write-Host 'SureBackup…'
+
+    # Virtual labs
+    foreach ($l in @(Get-Safe { Get-VBRVirtualLab } @())) {
+        $vlabRows += [pscustomobject][ordered]@{
+            'Virtual lab'  = $l.Name
+            'Plateforme'   = Get-Safe { "$($l.Platform)" } (Get-Safe { $l.GetType().Name })
+            'Hôte'         = Get-Safe { $l.Server.Name } (Get-Safe { $l.Host.Name })
+            'Description'  = Get-Safe { $l.Description }
+            'Détails'      = Get-Safe { Format-Flat $l 0 }
+        }
+    }
+
+    # Application groups
+    foreach ($g in @(Get-Safe { Get-VBRApplicationGroup } @())) {
+        $vms = @(Get-Safe { $g.VM } (Get-Safe { $g.VirtualMachine } @()))
+        $appGroupRows += [pscustomobject][ordered]@{
+            'Application group' = $g.Name
+            'Plateforme'        = Get-Safe { "$($g.Platform)" }
+            'Nb VM'             = $vms.Count
+            'VM (ordre de démarrage)' = ($vms | ForEach-Object {
+                    $n = Get-Safe { $_.Name } (Get-Safe { $_.VM.Name })
+                    $roles = Get-Safe { (@($_.Role) | ForEach-Object { "$_" }) -join '/' }
+                    if ($roles) { "$n [$roles]" } else { $n } }) -join ', '
+            'Description'       = Get-Safe { $g.Description }
+        }
+    }
+
+    # Sessions SureBackup (pour le dernier résultat)
+    $sbSessions = @(Get-Safe { Get-VBRSureBackupSession } @())
+
+    foreach ($j in @(Get-Safe { Get-VBRSureBackupJob } @())) {
+        $linked  = @(Get-Safe { $j.LinkedJob } @())
+        $linkedTxt = ($linked | ForEach-Object {
+                $ln = Get-Safe { $_.Job.Name } (Get-Safe { $_.Name })
+                $lr = Get-Safe { (@($_.Role) | ForEach-Object { "$_" }) -join '/' }
+                if ($lr) { "$ln [$lr]" } else { $ln } }) -join ', '
+        $vo = Get-Safe { $j.VerificationOptions } $null
+        $so = Get-Safe { $j.ScheduleOptions } $null
+        $last = @($sbSessions | Where-Object { "$($_.JobId)" -eq "$($j.Id)" -or $_.JobName -eq $j.Name } |
+                  Sort-Object { Get-Safe { $_.CreationTime } (Get-Safe { $_.EndTime } ([datetime]0)) } -Descending | Select-Object -First 1)
+        $last = if ($last.Count) { $last[0] } else { $null }
+        $lastTxt = Get-Safe { "$($last.Result) le $(([datetime]$last.EndTime).ToString('yyyy-MM-dd HH:mm'))" }
+
+        $sbJobRows += [pscustomobject][ordered]@{
+            'Job SureBackup'    = $j.Name
+            'Activé'            = Get-Safe { $j.IsEnabled } (Get-Safe { $j.JobEnabled })
+            'Virtual lab'       = Get-Safe { $j.VirtualLab.Name }
+            'Application group' = Get-Safe { $j.ApplicationGroup.Name }
+            'Jobs liés'         = $linkedTxt
+            'Planification'     = Get-Safe { Format-Flat $so 1 }
+            'Dernier résultat'  = $lastTxt
+        }
+
+        $kv = [ordered]@{
+            'Nom'                              = $j.Name
+            'Description'                      = Get-Safe { $j.Description }
+            'Plateforme'                       = Get-Safe { "$($j.Platform)" }
+            'Activé'                           = Get-Safe { $j.IsEnabled } (Get-Safe { $j.JobEnabled })
+            'Virtual lab'                      = Get-Safe { $j.VirtualLab.Name }
+            'Application group'                = Get-Safe { $j.ApplicationGroup.Name }
+            'Garder l''application group allumé' = Get-Safe { $j.KeepApplicationGroupRunning }
+            'Lier des jobs'                    = Get-Safe { $j.LinkToJobs } (Get-Safe { $j.EnableLinkJob })
+            'Jobs liés [rôles]'                = $linkedTxt
+            'VM démarrées simultanément (max)' = Get-Safe { $j.MaxConcurrentVMs }
+            'Machines aléatoires'              = Get-Safe { "$($j.ProcessRandomMachines) (max $($j.RandomMachinesMaxCount))" }
+            'Options de vérification'          = Get-Safe { Format-Flat $vo 1 }
+            'Planification'                    = Get-Safe { Format-Flat $so 1 }
+            'Dernier résultat'                 = $lastTxt
+        }
+        if ($linked.Count) {
+            $i = 0
+            foreach ($l in $linked) {
+                $i++
+                $kv["Job lié $i – options"] = Get-Safe { Format-Flat $l 1 }
+            }
+        }
+        $sbDetails += @{ Name = $j.Name; KV = $kv }
+
+        # Résultat par VM de la dernière session
+        if ($last -and (Test-Cmd 'Get-VBRSureBackupTaskSession')) {
+            foreach ($t in @(Get-Safe { Get-VBRSureBackupTaskSession -Session $last } @())) {
+                $sbVerifRows += [pscustomobject][ordered]@{
+                    'Job SureBackup' = $j.Name
+                    'VM'             = Get-Safe { $t.Name } (Get-Safe { $t.VMName })
+                    'Résultat'       = Get-Safe { "$($t.Result)" } (Get-Safe { "$($t.Status)" })
+                    'Démarrage'      = Get-Safe { ([datetime]$t.StartTime).ToString('yyyy-MM-dd HH:mm') }
+                    'Fin'            = Get-Safe { ([datetime]$t.EndTime).ToString('yyyy-MM-dd HH:mm') }
+                    'Détails'        = Get-Safe { Format-Flat $t 0 1000 }
+                }
+            }
+        }
+    }
+}
+#endregion
+
 #region ---------- VM réellement sauvegardées (points de restauration) ----------
 Write-Host 'Points de restauration par VM…'
 $vmRows = @()
@@ -460,6 +559,10 @@ $sections = [ordered]@{
     'BackupCopy'         = $copyRows
     'Agents'             = $agentRows
     'Fichiers_NAS'       = $nasRows
+    'SureBackup_Jobs'    = $sbJobRows
+    'SureBackup_Verif'   = $sbVerifRows
+    'ApplicationGroups'  = $appGroupRows
+    'VirtualLabs'        = $vlabRows
     'VM_Sauvegardees'    = $vmRows
 }
 foreach ($k in $sections.Keys) {
@@ -467,12 +570,13 @@ foreach ($k in $sections.Keys) {
         $sections[$k] | Export-Csv -Path (Join-Path $outDir "$k.csv") -Delimiter ';' -NoTypeInformation -Encoding $csvEnc
     }
 }
-$jobDetailsFlat = foreach ($d in $jobDetails) { foreach ($key in $d.KV.Keys) { [pscustomobject]@{ Job = $d.Name; 'Propriété' = $key; Valeur = [string]$d.KV[$key] } } }
+$jobDetailsFlat = foreach ($d in @($jobDetails) + @($sbDetails)) { foreach ($key in $d.KV.Keys) { [pscustomobject]@{ Job = $d.Name; 'Propriété' = $key; Valeur = [string]$d.KV[$key] } } }
 $jobDetailsFlat | Export-Csv -Path (Join-Path $outDir 'Jobs_Details.csv') -Delimiter ';' -NoTypeInformation -Encoding $csvEnc
 
 $json = [ordered]@{ Serveur = $Server; Build = $vbrVersion; Date = (Get-Date).ToString('s') }
 foreach ($k in $sections.Keys) { $json[$k] = @($sections[$k]) }
 $json['Jobs_Details'] = @($jobDetails | ForEach-Object { [ordered]@{ Job = $_.Name; Parametres = $_.KV } })
+$json['SureBackup_Details'] = @($sbDetails | ForEach-Object { [ordered]@{ Job = $_.Name; Parametres = $_.KV } })
 $json | ConvertTo-Json -Depth 6 | Out-File -FilePath (Join-Path $outDir 'Export.json') -Encoding UTF8
 
 if (Get-Module -ListAvailable -Name ImportExcel) {
@@ -507,6 +611,7 @@ function Add-Table {
     $h = ($Rows | ConvertTo-Html -Fragment | Out-String)
     if ($Class) { $h = $h -replace '<table>', "<table class=`"$Class`">" }
     # Coloration des statuts
+    $h = $h -replace '<td>(Success[^<]*)</td>', '<td class="Success">$1</td>' -replace '<td>(Warning[^<]*)</td>', '<td class="Warning">$1</td>' -replace '<td>(Failed[^<]*)</td>', '<td class="Failed">$1</td>'
     $h = $h -replace '<td>(Success)</td>', '<td class="Success">$1</td>' -replace '<td>(Warning)</td>', '<td class="Warning">$1</td>' -replace '<td>(Failed)</td>', '<td class="Failed">$1</td>'
     return $h
 }
@@ -515,7 +620,7 @@ $sb = New-Object System.Text.StringBuilder
 [void]$sb.Append("<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'><title>Veeam B&amp;R – $Server</title>$css</head><body>")
 [void]$sb.Append("<h1>Configuration Veeam Backup &amp; Replication</h1>")
 [void]$sb.Append("<p class='meta'>Serveur : <b>$Server</b> — Build : <b>$vbrVersion</b> — Export du $(Get-Date -Format 'dd/MM/yyyy HH:mm')</p>")
-[void]$sb.Append("<p class='toc'><a href='#resume'>Résumé</a><a href='#repos'>Repositories</a><a href='#jobs'>Jobs</a><a href='#details'>Détail des jobs</a><a href='#copy'>Backup copy</a><a href='#agents'>Agents</a><a href='#nas'>Fichiers/NAS</a><a href='#vms'>VM sauvegardées</a></p>")
+[void]$sb.Append("<p class='toc'><a href='#resume'>Résumé</a><a href='#repos'>Repositories</a><a href='#jobs'>Jobs</a><a href='#details'>Détail des jobs</a><a href='#copy'>Backup copy</a><a href='#agents'>Agents</a><a href='#nas'>Fichiers/NAS</a><a href='#surebackup'>SureBackup</a><a href='#vms'>VM sauvegardées</a></p>")
 
 $resume = [ordered]@{
     'Repositories'                = $repoRows.Count
@@ -525,6 +630,9 @@ $resume = [ordered]@{
     'Jobs backup copy'            = $copyRows.Count
     'Jobs agents'                 = $agentRows.Count
     'Jobs fichiers / NAS'         = $nasRows.Count
+    'Jobs SureBackup'             = $sbJobRows.Count
+    'Application groups'          = $appGroupRows.Count
+    'Virtual labs'                = $vlabRows.Count
     'VM / machines avec points'   = @($vmRows | Select-Object -ExpandProperty 'VM / machine' -Unique).Count
     'Backups orphelins'           = @($vmRows | Where-Object { $_.Orphelin -ne 'Non' }).Count
 }
@@ -543,6 +651,13 @@ foreach ($d in $jobDetails) {
 [void]$sb.Append("<h2 id='copy'>Backup copy</h2>" + (Add-Table $copyRows))
 [void]$sb.Append("<h2 id='agents'>Jobs agents</h2>" + (Add-Table $agentRows))
 [void]$sb.Append("<h2 id='nas'>Jobs fichiers / NAS</h2>" + (Add-Table $nasRows))
+[void]$sb.Append("<h2 id='surebackup'>SureBackup</h2>" + (Add-Table $sbJobRows))
+foreach ($d in $sbDetails) {
+    [void]$sb.Append("<h3>$([System.Net.WebUtility]::HtmlEncode($d.Name))</h3>" + (Add-Table (ConvertTo-KV $d.KV) 'kv'))
+}
+[void]$sb.Append("<h3>Dernière vérification par VM</h3>" + (Add-Table $sbVerifRows))
+[void]$sb.Append("<h3>Application groups</h3>" + (Add-Table $appGroupRows))
+[void]$sb.Append("<h3>Virtual labs</h3>" + (Add-Table ($vlabRows | Select-Object * -ExcludeProperty 'Détails')))
 [void]$sb.Append("<h2 id='vms'>VM / machines sauvegardées</h2>" + (Add-Table $vmRows))
 [void]$sb.Append("<h3>Périmètre déclaré dans les jobs (objets inclus/exclus)</h3>" + (Add-Table $scopeRows))
 [void]$sb.Append("</body></html>")
